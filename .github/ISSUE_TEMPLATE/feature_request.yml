@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new firewall capability, AI client detector, or dashboard improvement.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What MCP security, visibility, or workflow gap does this address?
+      placeholder: When using AI agents with ..., it is currently hard to ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI, proxy, policy schema, or UI behavior you envision.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component Area
+      options:
+        - Scanner / Detection Engine
+        - Proxy (stdio / Streamable HTTP)
+        - Hub Server & API
+        - Dashboard UI
+        - CLI / Client Config Discovery
+        - Audit Ledger & Export
+        - Documentation / DX
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Trade-offs
+      description: Any alternative approaches, latency impacts, or false-positive trade-offs?
+    validations:
+      required: false

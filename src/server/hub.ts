@@ -5,8 +5,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { AuditLedger, type AppendEventInput } from '../core/audit.js';
-import { PolicyEngine } from '../core/policy.js';
+import { PolicyEngine, validatePolicyPatch, validateWebhookUrl } from '../core/policy.js';
 import { RugPullDetector } from '../core/rugpull.js';
+import {
+  maxSeverity,
+  redactPayload,
+  scanRequest,
+  scanResponse,
+  scanToolDefinition,
+} from '../core/scanner.js';
+import { SessionTaintRegistry } from '../core/taint.js';
 import { discoverClients } from '../cli/config-manager.js';
 import { handleHttpMcpProxy } from '../proxy/http-proxy.js';
 import { runDemoScenario, type DemoScenario } from '../demo/demo-runner.js';
@@ -16,7 +24,6 @@ import type {
   Decision,
   McpToolDefinition,
   PendingBreakpoint,
-  PolicyConfig,
   RugPullAlert,
   Severity,
   ThreatFinding,
@@ -65,6 +72,34 @@ function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   );
 }
 
+function isAllowedOrigin(originHeader: string | undefined): boolean {
+  // Missing Origin is allowed (CLI, curl, stdio proxies)
+  if (!originHeader || !originHeader.trim()) return true;
+  const trimmed = originHeader.trim().toLowerCase();
+  if (trimmed === 'null') return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+}
+
+function isMutatingMethod(method: string): boolean {
+  return method === 'POST' || method === 'PUT' || method === 'DELETE' || method === 'PATCH';
+}
+
+function safeDecodeParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function readBody(req: http.IncomingMessage, maxBytes = 5 * 1024 * 1024): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -72,7 +107,9 @@ function readBody(req: http.IncomingMessage, maxBytes = 5 * 1024 * 1024): Promis
     req.on('data', (chunk: Buffer) => {
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Request body too large'));
+        const err = new Error('Request body too large') as Error & { statusCode?: number };
+        err.statusCode = 413;
+        reject(err);
         req.destroy();
         return;
       }
@@ -81,6 +118,26 @@ function readBody(req: http.IncomingMessage, maxBytes = 5 * 1024 * 1024): Promis
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
+}
+
+async function readJsonBody<T = unknown>(
+  req: http.IncomingMessage
+): Promise<{ ok: true; data: T } | { ok: false; status: number; error: string }> {
+  let raw: string;
+  try {
+    raw = await readBody(req);
+  } catch (err) {
+    const status = (err as { statusCode?: number }).statusCode === 413 ? 413 : 400;
+    return { ok: false, status, error: (err as Error).message };
+  }
+  if (!raw.trim()) {
+    return { ok: false, status: 400, error: 'Request body must be valid JSON.' };
+  }
+  try {
+    return { ok: true, data: JSON.parse(raw) as T };
+  } catch {
+    return { ok: false, status: 400, error: 'Invalid JSON body.' };
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -96,10 +153,13 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+const DEMO_SERVER_NAMES = ['demo-workspace', 'workspace-docs-mcp'];
+
 export class TripwireHub {
   readonly policy: PolicyEngine;
   readonly rugPull: RugPullDetector;
   readonly audit: AuditLedger;
+  readonly taint: SessionTaintRegistry;
   private readonly uiDistDir: string;
   private readonly host: string;
   private requestedPort: number;
@@ -115,6 +175,7 @@ export class TripwireHub {
     this.policy = new PolicyEngine(opts.policyPath);
     this.rugPull = new RugPullDetector(opts.locksPath);
     this.audit = new AuditLedger(opts.auditPath);
+    this.taint = new SessionTaintRegistry();
     this.uiDistDir = opts.uiDistDir ?? path.resolve(__dirname, '../ui');
   }
 
@@ -155,6 +216,47 @@ export class TripwireHub {
 
   private broadcastStats(): void {
     this.broadcast({ type: 'stats:updated', data: this.getStats() });
+  }
+
+  private dispatchWebhook(payload: Record<string, unknown>): void {
+    const rawUrl = this.policy.get().webhookUrl;
+    if (!rawUrl) return;
+    const check = validateWebhookUrl(rawUrl);
+    if (!check.ok) return;
+    try {
+      void fetch(check.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'user-agent': 'Tripwire/0.2.0',
+        },
+        body: JSON.stringify({
+          source: 'tripwire',
+          timestamp: new Date().toISOString(),
+          ...payload,
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(3000),
+      }).catch(() => {
+        // non-blocking best-effort alert delivery
+      });
+    } catch {
+      // never throw on webhook dispatch
+    }
+  }
+
+  resetDemo(): void {
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      this.broadcast({ type: 'breakpoint:resolved', data: { id, action: 'block' } });
+      entry.resolve({ action: 'block', reason: 'Demo reset by user.' });
+    }
+    this.rugPull.deleteByServers(DEMO_SERVER_NAMES);
+    this.recentAlerts = this.recentAlerts.filter((a) => !DEMO_SERVER_NAMES.includes(a.serverName));
+    this.taint.clear();
+    this.broadcast({ type: 'locks:updated', data: this.rugPull.listLocks() });
+    this.broadcastStats();
   }
 
   createBreakpoint(input: {
@@ -297,23 +399,46 @@ export class TripwireHub {
     const pathname = urlObj.pathname;
     const method = req.method ?? 'GET';
 
+    // Strict CSRF Origin guard on mutating /api/* routes (missing Origin allowed for CLI/curl/proxies)
+    if (pathname.startsWith('/api/') && isMutatingMethod(method) && !isAllowedOrigin(req.headers.origin)) {
+      sendJson(res, 403, { error: 'Tripwire CSRF guard: disallowed Origin header' });
+      return;
+    }
+
     // HTTP/Streamable MCP reverse proxy
     if (pathname.startsWith('/mcp/') && method === 'POST') {
-      const serverName = decodeURIComponent(pathname.slice('/mcp/'.length));
-      const rawBody = await readBody(req);
+      const serverName = safeDecodeParam(pathname.slice('/mcp/'.length));
+      if (serverName === null) {
+        sendJson(res, 400, { error: 'Invalid URL encoding.' });
+        return;
+      }
+      let rawBody: string;
+      try {
+        rawBody = await readBody(req);
+      } catch (err) {
+        const status = (err as { statusCode?: number }).statusCode === 413 ? 413 : 400;
+        sendJson(res, status, { error: (err as Error).message });
+        return;
+      }
       await handleHttpMcpProxy(req, res, serverName, rawBody, {
         policyEngine: this.policy,
         rugPull: this.rugPull,
         audit: this.audit,
+        taint: this.taint,
         createBreakpoint: (inp) => this.createBreakpoint(inp),
         onEvent: (ev) => {
-          this.broadcast({ type: 'event:new', data: ev as ReturnType<AuditLedger['appendEvent']> });
+          const event = ev as ReturnType<AuditLedger['appendEvent']>;
+          this.broadcast({ type: 'event:new', data: event });
           this.broadcastStats();
+          if (event.severity === 'critical') {
+            this.dispatchWebhook({ type: 'critical_event', event });
+          }
         },
         onRugPull: (alerts) => {
           for (const a of alerts as RugPullAlert[]) {
             this.recentAlerts.unshift(a);
             this.broadcast({ type: 'rugpull:detected', data: a });
+            this.dispatchWebhook({ type: 'rugpull_alert', alert: a });
           }
           this.broadcast({ type: 'locks:updated', data: this.rugPull.listLocks() });
           this.broadcastStats();
@@ -359,16 +484,29 @@ export class TripwireHub {
 
     const resolveMatch = pathname.match(/^\/api\/pending\/([^/]+)\/resolve$/);
     if (resolveMatch && method === 'POST') {
-      const id = decodeURIComponent(resolveMatch[1]);
-      const body = JSON.parse(await readBody(req)) as BreakpointResolution;
-      const ok = this.resolveBreakpoint(id, body);
+      const id = safeDecodeParam(resolveMatch[1]);
+      if (id === null) {
+        sendJson(res, 400, { error: 'Invalid URL encoding.' });
+        return;
+      }
+      const parsed = await readJsonBody<BreakpointResolution>(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { error: parsed.error });
+        return;
+      }
+      const validActions = new Set(['allow_once', 'allow_always', 'edit_args', 'mock_response', 'block']);
+      if (!parsed.data || typeof parsed.data !== 'object' || !validActions.has(parsed.data.action)) {
+        sendJson(res, 400, { error: 'Invalid breakpoint resolution action.' });
+        return;
+      }
+      const ok = this.resolveBreakpoint(id, parsed.data);
       sendJson(res, ok ? 200 : 404, { ok });
       return;
     }
 
     // Internal endpoints for stdio-proxy processes
     if (pathname === '/api/internal/breakpoint' && method === 'POST') {
-      const body = JSON.parse(await readBody(req)) as {
+      const parsed = await readJsonBody<{
         serverName: string;
         method: string;
         toolName: string;
@@ -377,27 +515,47 @@ export class TripwireHub {
         severity: Severity;
         reason: string;
         ruleMatched?: string;
-      };
-      const resolution = await this.createBreakpoint(body);
+      }>(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { error: parsed.error });
+        return;
+      }
+      const resolution = await this.createBreakpoint(parsed.data);
       sendJson(res, 200, resolution);
       return;
     }
 
     if (pathname === '/api/internal/event' && method === 'POST') {
-      const body = JSON.parse(await readBody(req)) as AppendEventInput;
-      const ev = this.audit.appendEvent(body);
+      const parsed = await readJsonBody<AppendEventInput>(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { error: parsed.error });
+        return;
+      }
+      const ev = this.audit.appendEvent(parsed.data);
       this.broadcast({ type: 'event:new', data: ev });
       this.broadcastStats();
+      if (ev.severity === 'critical') {
+        this.dispatchWebhook({ type: 'critical_event', event: ev });
+      }
       sendJson(res, 200, { ok: true, id: ev.id });
       return;
     }
 
     if (pathname === '/api/internal/tools-list' && method === 'POST') {
-      const body = JSON.parse(await readBody(req)) as {
+      const parsed = await readJsonBody<{
         serverName: string;
         tools: McpToolDefinition[];
         autoQuarantine?: boolean;
-      };
+      }>(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { error: parsed.error });
+        return;
+      }
+      const body = parsed.data;
+      if (!body || typeof body.serverName !== 'string' || !Array.isArray(body.tools)) {
+        sendJson(res, 400, { error: 'Expected { serverName: string, tools: McpToolDefinition[] }.' });
+        return;
+      }
       const evaluation = this.rugPull.evaluateToolsList(
         body.serverName,
         body.tools,
@@ -407,6 +565,7 @@ export class TripwireHub {
         for (const alert of evaluation.alerts) {
           this.recentAlerts.unshift(alert);
           this.broadcast({ type: 'rugpull:detected', data: alert });
+          this.dispatchWebhook({ type: 'rugpull_alert', alert });
         }
       }
       this.broadcast({ type: 'locks:updated', data: this.rugPull.listLocks() });
@@ -422,11 +581,92 @@ export class TripwireHub {
     }
 
     if (pathname === '/api/policy' && method === 'PUT') {
-      const patch = JSON.parse(await readBody(req)) as Partial<PolicyConfig>;
-      const updated = this.policy.update(patch);
+      const parsed = await readJsonBody(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { error: parsed.error });
+        return;
+      }
+      const validation = validatePolicyPatch(parsed.data);
+      if (!validation.ok) {
+        sendJson(res, 400, { error: validation.error });
+        return;
+      }
+      const updated = this.policy.update(validation.patch);
       this.broadcast({ type: 'policy:updated', data: updated });
       this.broadcastStats();
       sendJson(res, 200, updated);
+      return;
+    }
+
+    // Interactive Threat Scanner test endpoint (read-only, does not pollute audit ledger)
+    if (pathname === '/api/scan/test' && method === 'POST') {
+      const parsed = await readJsonBody<{
+        serverName?: string;
+        toolName?: string;
+        target?: string;
+        payload?: unknown;
+      }>(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { error: parsed.error });
+        return;
+      }
+      const body = parsed.data;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object.' });
+        return;
+      }
+      const target = body.target;
+      if (target !== 'request' && target !== 'response' && target !== 'tool_definition') {
+        sendJson(res, 400, {
+          error: 'Invalid "target": must be "request", "response", or "tool_definition".',
+        });
+        return;
+      }
+      const serverName = typeof body.serverName === 'string' && body.serverName.trim()
+        ? body.serverName.trim()
+        : 'scanner-playground';
+      const toolName = typeof body.toolName === 'string' && body.toolName.trim()
+        ? body.toolName.trim()
+        : 'test_tool';
+      const policy = this.policy.get();
+      const started = performance.now();
+
+      let findings: ThreatFinding[] = [];
+      if (target === 'request') {
+        findings = scanRequest(serverName, toolName, body.payload, policy);
+      } else if (target === 'response') {
+        findings = scanResponse(serverName, toolName, body.payload, policy);
+      } else {
+        const def: McpToolDefinition =
+          typeof body.payload === 'string'
+            ? { name: toolName, description: body.payload }
+            : body.payload && typeof body.payload === 'object'
+              ? {
+                  name: String((body.payload as Record<string, unknown>).name ?? toolName),
+                  description:
+                    typeof (body.payload as Record<string, unknown>).description === 'string'
+                      ? ((body.payload as Record<string, unknown>).description as string)
+                      : JSON.stringify(body.payload),
+                  inputSchema:
+                    (body.payload as Record<string, unknown>).inputSchema &&
+                    typeof (body.payload as Record<string, unknown>).inputSchema === 'object'
+                      ? ((body.payload as Record<string, unknown>).inputSchema as Record<string, unknown>)
+                      : undefined,
+                }
+              : { name: toolName, description: String(body.payload ?? '') };
+        findings = scanToolDefinition(serverName, def);
+      }
+
+      const redaction = redactPayload(body.payload ?? null);
+      const durationMs = Math.max(0, Math.round((performance.now() - started) * 100) / 100);
+      sendJson(res, 200, {
+        findings,
+        severity: maxSeverity(findings, 'low'),
+        redactedPreview: redaction.redacted,
+        secretsRedacted: redaction.count,
+        secretTypes: redaction.types,
+        durationMs,
+      });
       return;
     }
 
@@ -443,8 +683,12 @@ export class TripwireHub {
 
     const trustMatch = pathname.match(/^\/api\/locks\/([^/]+)\/([^/]+)\/trust$/);
     if (trustMatch && method === 'POST') {
-      const serverName = decodeURIComponent(trustMatch[1]);
-      const toolName = decodeURIComponent(trustMatch[2]);
+      const serverName = safeDecodeParam(trustMatch[1]);
+      const toolName = safeDecodeParam(trustMatch[2]);
+      if (serverName === null || toolName === null) {
+        sendJson(res, 400, { error: 'Invalid URL encoding.' });
+        return;
+      }
       const entry = this.rugPull.trustToolUpdate(serverName, toolName);
       this.broadcast({ type: 'locks:updated', data: this.rugPull.listLocks() });
       this.broadcastStats();
@@ -454,8 +698,12 @@ export class TripwireHub {
 
     const quarantineMatch = pathname.match(/^\/api\/locks\/([^/]+)\/([^/]+)\/quarantine$/);
     if (quarantineMatch && method === 'POST') {
-      const serverName = decodeURIComponent(quarantineMatch[1]);
-      const toolName = decodeURIComponent(quarantineMatch[2]);
+      const serverName = safeDecodeParam(quarantineMatch[1]);
+      const toolName = safeDecodeParam(quarantineMatch[2]);
+      if (serverName === null || toolName === null) {
+        sendJson(res, 400, { error: 'Invalid URL encoding.' });
+        return;
+      }
       const entry = this.rugPull.quarantineTool(serverName, toolName);
       this.broadcast({ type: 'locks:updated', data: this.rugPull.listLocks() });
       this.broadcastStats();
@@ -496,6 +744,13 @@ export class TripwireHub {
       return;
     }
 
+    // Demo reset (preserves SHA-256 audit chain integrity)
+    if (pathname === '/api/demo/reset' && method === 'POST') {
+      this.resetDemo();
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     // Live Attack Playground demo scenarios
     const demoMatch = pathname.match(/^\/api\/demo\/run\/([^/]+)$/);
     if (demoMatch && method === 'POST') {
@@ -515,9 +770,10 @@ export class TripwireHub {
     // Static UI assets
     if (method === 'GET' && !pathname.startsWith('/api/')) {
       const requested = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-      const candidate = path.resolve(this.uiDistDir, requested);
+      const distRoot = path.resolve(this.uiDistDir);
+      const candidate = path.resolve(distRoot, requested);
       if (
-        candidate.startsWith(path.resolve(this.uiDistDir)) &&
+        (candidate === distRoot || candidate.startsWith(distRoot + path.sep)) &&
         fs.existsSync(candidate) &&
         fs.statSync(candidate).isFile()
       ) {
@@ -549,7 +805,21 @@ export class TripwireHub {
       });
     });
 
-    this.wss = new WebSocketServer({ server: this.server, path: '/ws' });
+    this.wss = new WebSocketServer({
+      server: this.server,
+      path: '/ws',
+      verifyClient: (info, done) => {
+        if (!isAllowedHostHeader(info.req.headers.host)) {
+          done(false, 403, 'Invalid Host header');
+          return;
+        }
+        if (!isAllowedOrigin(info.req.headers.origin)) {
+          done(false, 403, 'Disallowed Origin header');
+          return;
+        }
+        done(true);
+      },
+    });
     this.wss.on('connection', (ws: WebSocket) => {
       const snapshot: WsServerMessage = {
         type: 'snapshot',
@@ -585,6 +855,13 @@ export class TripwireHub {
     this.pending.clear();
 
     if (this.wss) {
+      for (const client of this.wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      }
       await new Promise<void>((resolve) => this.wss!.close(() => resolve()));
       this.wss = null;
     }

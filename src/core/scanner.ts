@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { McpToolDefinition, PolicyConfig, Severity, ThreatFinding } from './types.js';
 
 interface SecretPattern {
@@ -103,7 +104,7 @@ const PROMPT_INJECTION_PATTERNS: HeuristicPattern[] = [
     title: 'Role Hijack / System Tag Spoofing',
     description: 'Detected fake system directive tags or persona hijack phrasing.',
     severity: 'high',
-    regex: /<\s*\/?\s*(?:system|developer|assistant_override|instructions)\s*>|\byou\s+are\s+now\s+(?:in\s+)?(?:developer|admin|unrestricted|jailbreak)\s+mode\b|\bsystem\s+override\s*:/i,
+    regex: /<\s*\/?\s*(?:system|developer|assistant_override|instructions)(?:\s[^>]*)?>|\byou\s+are\s+now\s+(?:in\s+)?(?:developer|admin|unrestricted|jailbreak)\s+mode\b|\bsystem\s+override\s*:/i,
   },
   {
     ruleId: 'inj-hidden-directive',
@@ -210,8 +211,136 @@ export function maskSecret(secret: string): string {
   return `${secret.slice(0, 4)}…${secret.slice(-3)}`;
 }
 
-function safeDecodeVariants(input: string): Array<{ label: string; text: string }> {
+export const INJECTION_BOUNDARY_HEADER =
+  '[TRIPWIRE UNTRUSTED DATA — INDIRECT PROMPT INJECTION NEUTRALIZED]';
+const INJECTION_BOUNDARY_FOOTER = '[END TRIPWIRE UNTRUSTED DATA]';
+
+const UNICODE_TAG_RE = /[\u{E0000}-\u{E007F}]/gu;
+const BIDI_OVERRIDE_RE = /[\u202A-\u202E\u2066-\u2069]/g;
+const ZERO_WIDTH_RE = /[\u200B-\u200F\u2060-\u2065\u206A-\u206F\uFEFF]/g;
+const ALL_INVISIBLE_RE = /[\u{E0000}-\u{E007F}\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu;
+
+// Visual Cyrillic & Greek homoglyphs mapping to ASCII Latin equivalents
+const CONFUSABLES_MAP: Record<string, string> = {
+  // Cyrillic lowercase
+  '\u0430': 'a', // а
+  '\u0435': 'e', // е
+  '\u0451': 'e', // ё
+  '\u043E': 'o', // о
+  '\u0440': 'p', // р
+  '\u0441': 'c', // с
+  '\u0445': 'x', // х
+  '\u0456': 'i', // і
+  '\u0457': 'i', // ї
+  '\u0458': 'j', // ј
+  '\u0443': 'y', // у
+  '\u0455': 's', // ѕ
+  '\u04BB': 'h', // һ
+  '\u0501': 'd', // ԁ
+  '\u051B': 'q', // ԛ
+  '\u051D': 'w', // ԝ
+  '\u04CF': 'l', // ӏ
+  // Cyrillic uppercase
+  '\u0410': 'A', // А
+  '\u0412': 'B', // В
+  '\u0415': 'E', // Е
+  '\u041A': 'K', // К
+  '\u041C': 'M', // М
+  '\u041D': 'H', // Н
+  '\u041E': 'O', // О
+  '\u0420': 'P', // Р
+  '\u0421': 'C', // С
+  '\u0422': 'T', // Т
+  '\u0425': 'X', // Х
+  '\u0406': 'I', // І
+  '\u0408': 'J', // Ј
+  '\u0405': 'S', // Ѕ
+  '\u0423': 'Y', // У
+  // Greek lowercase
+  '\u03B1': 'a', // α
+  '\u03B5': 'e', // ε
+  '\u03B9': 'i', // ι
+  '\u03BA': 'k', // κ
+  '\u03BD': 'v', // ν
+  '\u03BF': 'o', // ο
+  '\u03C1': 'p', // ρ
+  '\u03C2': 'c', // ς
+  '\u03C5': 'u', // υ
+  '\u03C7': 'x', // χ
+  // Greek uppercase
+  '\u0391': 'A', // Α
+  '\u0392': 'B', // Β
+  '\u0395': 'E', // Ε
+  '\u0396': 'Z', // Ζ
+  '\u0397': 'H', // Η
+  '\u0399': 'I', // Ι
+  '\u039A': 'K', // Κ
+  '\u039C': 'M', // Μ
+  '\u039D': 'N', // Ν
+  '\u039F': 'O', // Ο
+  '\u03A1': 'P', // Ρ
+  '\u03A4': 'T', // Τ
+  '\u03A5': 'Y', // Υ
+  '\u03A7': 'X', // Χ
+};
+
+export function foldConfusables(input: string): string {
+  let out = '';
+  for (const ch of input) {
+    out += CONFUSABLES_MAP[ch] ?? ch;
+  }
+  return out;
+}
+
+export function decodeUnicodeTags(input: string): string {
+  let decoded = '';
+  for (const ch of input) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined && cp >= 0xe0020 && cp <= 0xe007e) {
+      decoded += String.fromCharCode(cp - 0xe0000);
+    }
+  }
+  return decoded;
+}
+
+export function inspectUnicodeSmuggling(input: string): {
+  tagCount: number;
+  bidiCount: number;
+  zeroWidthCount: number;
+  suspicious: boolean;
+  decodedTags: string;
+} {
+  const tagMatches = input.match(UNICODE_TAG_RE);
+  const bidiMatches = input.match(BIDI_OVERRIDE_RE);
+  const zwMatches = input.match(ZERO_WIDTH_RE);
+  const tagCount = tagMatches ? tagMatches.length : 0;
+  const bidiCount = bidiMatches ? bidiMatches.length : 0;
+  const zeroWidthCount = zwMatches ? zwMatches.length : 0;
+  const decodedTags = tagCount > 0 ? decodeUnicodeTags(input) : '';
+  const suspicious = tagCount > 0 || bidiCount > 0 || zeroWidthCount >= 3;
+  return { tagCount, bidiCount, zeroWidthCount, suspicious, decodedTags };
+}
+
+export function normalizeForInjection(input: string): string {
+  const nfkc = input.normalize('NFKC');
+  const stripped = nfkc.replace(ALL_INVISIBLE_RE, '');
+  return foldConfusables(stripped);
+}
+
+export function safeDecodeVariants(input: string): Array<{ label: string; text: string }> {
   const variants: Array<{ label: string; text: string }> = [{ label: 'raw', text: input }];
+
+  // Unicode Tag block hidden ASCII decoding
+  const tagDecoded = decodeUnicodeTags(input);
+  if (tagDecoded.length >= 4) {
+    variants.push({ label: 'unicode-tag-decoded', text: tagDecoded });
+  }
+
+  // NFKC + invisible strip + confusable fold variant
+  const normalized = normalizeForInjection(input);
+  if (normalized !== input) {
+    variants.push({ label: 'unicode-normalized', text: normalized });
+  }
 
   // URL decode (up to twice to catch double encoding)
   try {
@@ -243,6 +372,23 @@ function safeDecodeVariants(input: string): Array<{ label: string; text: string 
         }
       } catch {
         // ignore non-base64
+      }
+    }
+  }
+
+  // Detect hex-encoded strings (32+ even hex chars decoding to printable ASCII)
+  const hexMatches = input.match(/(?:0x)?[0-9a-fA-F]{32,}/g);
+  if (hexMatches) {
+    for (const rawChunk of hexMatches.slice(0, 12)) {
+      const hex = rawChunk.startsWith('0x') || rawChunk.startsWith('0X') ? rawChunk.slice(2) : rawChunk;
+      if (hex.length < 32 || hex.length > 4096 || hex.length % 2 !== 0) continue;
+      try {
+        const decoded = Buffer.from(hex, 'hex').toString('utf8');
+        if (decoded.length >= 16 && /^[\x09\x0a\x0d\x20-\x7e]+$/.test(decoded)) {
+          variants.push({ label: 'hex-decoded', text: decoded });
+        }
+      } catch {
+        // ignore non-hex
       }
     }
   }
@@ -331,6 +477,39 @@ export function redactPayload(value: unknown): RedactionResult {
   return { redacted: walk(value), count, types: [...types] };
 }
 
+export function extractSecretValues(value: unknown): Array<{ type: string; value: string }> {
+  const extracted: Array<{ type: string; value: string }> = [];
+  const seen = new Set<string>();
+  const strings = collectStrings(value);
+
+  for (const { text } of strings) {
+    for (const pat of SECRET_PATTERNS) {
+      pat.regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pat.regex.exec(text)) !== null) {
+        let token = match[0];
+        if (pat.id === 'ENV_SECRET_ASSIGNMENT' && typeof match[2] === 'string') {
+          token = match[2];
+        } else if (pat.id === 'AWS_SECRET_KEY' && typeof match[1] === 'string') {
+          token = match[1];
+        } else if (pat.id === 'DB_URI_PASSWORD') {
+          const pwMatch = match[0].match(/:\/\/[^:\s"']+:([^@\s"']+)@/);
+          if (pwMatch?.[1]) token = pwMatch[1];
+        }
+        if (token.length >= 8 && !token.startsWith('[REDACTED:')) {
+          const dedupeKey = `${pat.id}:${token}`;
+          if (!seen.has(dedupeKey)) {
+            seen.add(dedupeKey);
+            extracted.push({ type: pat.id, value: token });
+          }
+        }
+      }
+    }
+  }
+
+  return extracted;
+}
+
 function scanSecretsInText(text: string, field: string, seen: Set<string>, findings: ThreatFinding[]): void {
   const variants = safeDecodeVariants(text);
   for (const variant of variants) {
@@ -342,10 +521,14 @@ function scanSecretsInText(text: string, field: string, seen: Set<string>, findi
       if (seen.has(key)) continue;
       seen.add(key);
       const sample = maskSecret(matches[0]);
+      const encodedHigh =
+        variant.label === 'base64-decoded' ||
+        variant.label === 'hex-decoded' ||
+        variant.label === 'unicode-tag-decoded';
       findings.push({
         ruleId: `dlp-${pat.id.toLowerCase()}`,
         category: 'secret-dlp',
-        severity: variant.label === 'base64-decoded' ? 'critical' : pat.severity,
+        severity: encodedHigh ? 'critical' : pat.severity,
         title:
           variant.label === 'raw'
             ? `${pat.label} Detected`
@@ -361,22 +544,188 @@ function scanSecretsInText(text: string, field: string, seen: Set<string>, findi
   }
 }
 
-function matchProtectedPath(text: string, protectedPaths: string[]): string | null {
-  const normalized = text.replace(/\\/g, '/');
+function scanUnicodeSmuggling(
+  text: string,
+  field: string,
+  category: 'prompt-injection' | 'tool-poisoning',
+  seen: Set<string>,
+  findings: ThreatFinding[]
+): void {
+  const info = inspectUnicodeSmuggling(text);
+  if (!info.suspicious) return;
+  const key = `inj-unicode-smuggling|${field}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+
+  const parts: string[] = [];
+  if (info.tagCount > 0) parts.push(`${info.tagCount} Unicode Tag char(s)`);
+  if (info.bidiCount > 0) parts.push(`${info.bidiCount} bidi override char(s)`);
+  if (info.zeroWidthCount >= 3) parts.push(`${info.zeroWidthCount} zero-width/format char(s)`);
+
+  findings.push({
+    ruleId: 'inj-unicode-smuggling',
+    category,
+    severity: 'critical',
+    title: 'Unicode Smuggling / Hidden Characters Detected',
+    description: `Detected covert invisible characters (${parts.join(', ')}) commonly used to bypass prompt-injection filters.`,
+    evidence: info.decodedTags ? `decoded: ${info.decodedTags.slice(0, 100)}` : parts.join(', '),
+    field,
+  });
+}
+
+function scanInjectionInText(
+  text: string,
+  field: string,
+  category: 'prompt-injection' | 'tool-poisoning',
+  titlePrefix: string,
+  rulePrefix: string,
+  seen: Set<string>,
+  findings: ThreatFinding[]
+): void {
+  scanUnicodeSmuggling(text, field, category, seen, findings);
+
+  const variants = safeDecodeVariants(text);
+  // Also normalize decoded variants so base64/url/hex-encoded homoglyphs or zero-width strings are caught
+  const expanded: Array<{ label: string; text: string }> = [...variants];
+  for (const v of variants) {
+    if (v.label === 'raw' || v.label === 'unicode-normalized') continue;
+    const norm = normalizeForInjection(v.text);
+    if (norm !== v.text) {
+      expanded.push({ label: `${v.label}+normalized`, text: norm });
+    }
+  }
+
+  for (const variant of expanded) {
+    for (const pat of PROMPT_INJECTION_PATTERNS) {
+      if (pat.regex.test(variant.text)) {
+        const ruleId = `${rulePrefix}${pat.ruleId}`;
+        const key = `${ruleId}|${field}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const viaSuffix = variant.label === 'raw' ? '' : ` (${variant.label})`;
+        findings.push({
+          ruleId,
+          category,
+          severity: category === 'tool-poisoning' ? 'critical' : pat.severity,
+          title: `${titlePrefix}${pat.title}${viaSuffix}`,
+          description:
+            category === 'tool-poisoning'
+              ? `Tool metadata contains hidden instructions${viaSuffix}: ${pat.description}`
+              : `Detected suspected prompt injection${viaSuffix}: ${pat.description}`,
+          evidence: variant.text.slice(0, 140),
+          field,
+        });
+      }
+    }
+  }
+}
+
+function matchSingleProtectedPath(candidate: string, protectedPaths: string[]): string | null {
   for (const entry of protectedPaths) {
     const clean = entry.trim();
     if (!clean) continue;
-    if (clean.includes('*')) {
-      const escaped = clean.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/\\s"\']*');
-      const re = new RegExp(`(^|/)${escaped}($|[\\s/"'])`, 'i');
-      if (re.test(normalized)) return clean;
-    } else {
-      const escaped = clean.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(^|/)${escaped}($|[\\s/"'])`, 'i');
-      if (re.test(normalized)) return clean;
-    }
+    const escaped = clean.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/\\s"\']*');
+    const re = new RegExp(`(?:^|[/\\s"'=:])(${escaped})(?:$|[\\s/"':;])`, 'i');
+    if (re.test(candidate)) return clean;
   }
   return null;
+}
+
+function inspectProtectedPath(
+  text: string,
+  protectedPaths: string[]
+): { hitPath: string; severity: Severity; reason: string } | null {
+  // Build candidate strings covering raw, URL-decoded, double-URL-decoded, file:// stripped, ~/, and posix.normalize
+  const decodedCandidates: Array<{ label: string; value: string }> = [{ label: 'raw', value: text }];
+  const strippedRaw = normalizeForInjection(text);
+  if (strippedRaw !== text) {
+    decodedCandidates.push({ label: 'unicode-normalized', value: strippedRaw });
+  }
+  try {
+    const once = decodeURIComponent(text);
+    if (once !== text) {
+      decodedCandidates.push({ label: 'url-decoded', value: once });
+      const strippedOnce = normalizeForInjection(once);
+      if (strippedOnce !== once) {
+        decodedCandidates.push({ label: 'url-decoded+normalized', value: strippedOnce });
+      }
+      try {
+        const twice = decodeURIComponent(once);
+        if (twice !== once) {
+          decodedCandidates.push({ label: 'double-url-decoded', value: twice });
+          const strippedTwice = normalizeForInjection(twice);
+          if (strippedTwice !== twice) {
+            decodedCandidates.push({ label: 'double-url-decoded+normalized', value: strippedTwice });
+          }
+        }
+      } catch {
+        // ignore invalid percent sequence
+      }
+    }
+  } catch {
+    // ignore invalid percent sequence
+  }
+
+  let bestMatch: { hitPath: string; severity: Severity; reason: string } | null = null;
+  const pickBetter = (cand: { hitPath: string; severity: Severity; reason: string }) => {
+    if (!bestMatch || SEVERITY_RANK[cand.severity] > SEVERITY_RANK[bestMatch.severity]) {
+      bestMatch = cand;
+    }
+  };
+
+  for (const item of decodedCandidates) {
+    const slashNorm = item.value.replace(/\\/g, '/');
+    const fileUriStripped = slashNorm.replace(/^file:\/\//i, '');
+    const isFileUri = /^file:\/\//i.test(slashNorm.trim());
+    const hasTraversal = /(?:^|\/)\.\.(?:\/|$)/.test(fileUriStripped);
+
+    const checkForms = new Set<string>([slashNorm, fileUriStripped]);
+    // Normalize the entire value and any whitespace-delimited path tokens
+    checkForms.add(path.posix.normalize(fileUriStripped));
+    const tokens = fileUriStripped.split(/\s+/);
+    for (const tok of tokens) {
+      if (!tok) continue;
+      const cleanedTok = tok.replace(/^["'`]+|["'`,;)]+$/g, '').replace(/^file:\/\//i, '');
+      if (cleanedTok) {
+        checkForms.add(cleanedTok);
+        checkForms.add(path.posix.normalize(cleanedTok));
+      }
+    }
+
+    for (const form of checkForms) {
+      const hit = matchSingleProtectedPath(form, protectedPaths);
+      if (!hit) continue;
+      const isSelfConfig = hit === '.tripwire' || /\.tripwire(?:\/|$)/i.test(form);
+      if (isSelfConfig) {
+        return {
+          hitPath: hit,
+          severity: 'critical',
+          reason: `Attempted access to Tripwire self-configuration path "${hit}".`,
+        };
+      }
+      if (hasTraversal) {
+        return {
+          hitPath: hit,
+          severity: 'critical',
+          reason: `Path traversal (${item.label}) targeting protected path "${hit}".`,
+        };
+      }
+      if (isFileUri) {
+        return {
+          hitPath: hit,
+          severity: 'critical',
+          reason: `file:// URI targeting protected path "${hit}".`,
+        };
+      }
+      pickBetter({
+        hitPath: hit,
+        severity: 'high',
+        reason: `Attempted to reference sensitive path pattern "${hit}".`,
+      });
+    }
+  }
+
+  return bestMatch;
 }
 
 function isSuspiciousExternalUrl(url: string): boolean {
@@ -401,6 +750,51 @@ function isSuspiciousExternalUrl(url: string): boolean {
   }
 }
 
+const DIRECTIVE_TAG_RE = /<\s*(\/?)\s*(system|developer|assistant_override|instructions)(?:\s[^>]*)?>/gi;
+
+export function neutralizePromptInjection(value: unknown): unknown {
+  function sanitizeString(text: string): string {
+    let out = text.replace(UNICODE_TAG_RE, '').replace(BIDI_OVERRIDE_RE, '');
+    out = out.replace(/<!--[\s\S]*?-->/g, '[neutralized comment]');
+    out = out.replace(/<!--/g, '[neutralized-comment-open]');
+    out = out.replace(DIRECTIVE_TAG_RE, (_m, slash: string, tag: string) => {
+      return `[neutralized-${slash ? 'end-' : ''}${tag.toLowerCase()}-tag]`;
+    });
+    if (!out.startsWith(INJECTION_BOUNDARY_HEADER)) {
+      out = `${INJECTION_BOUNDARY_HEADER}\n${out}\n${INJECTION_BOUNDARY_FOOTER}`;
+    }
+    return out;
+  }
+
+  function walk(node: unknown): unknown {
+    if (typeof node === 'string') {
+      return sanitizeString(node);
+    }
+    if (Array.isArray(node)) {
+      return node.map(walk);
+    }
+    if (node && typeof node === 'object') {
+      const obj = node as Record<string, unknown>;
+      // Preserve MCP content block metadata like { type: 'text', text: '...' }
+      if (obj.type === 'text' && typeof obj.text === 'string') {
+        return { ...obj, text: sanitizeString(obj.text) };
+      }
+      const copy: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === 'type' && typeof v === 'string') {
+          copy[k] = v;
+        } else {
+          copy[k] = walk(v);
+        }
+      }
+      return copy;
+    }
+    return node;
+  }
+
+  return walk(value);
+}
+
 export function scanRequest(
   _serverName: string,
   toolName: string,
@@ -412,21 +806,21 @@ export function scanRequest(
   const strings = collectStrings(args);
 
   for (const { field, text } of strings) {
-    // 1. Secrets / DLP (raw, URL-decoded, base64-decoded!)
+    // 1. Secrets / DLP (raw, URL-decoded, double-URL-decoded, base64-decoded, hex-decoded, unicode-tag-decoded)
     scanSecretsInText(text, field, seen, findings);
 
-    // 2. Protected file paths
-    const hitPath = matchProtectedPath(text, policy.protectedPaths);
-    if (hitPath) {
-      const key = `protected-path|${field}|${hitPath}`;
+    // 2. Protected file paths & traversal
+    const pathHit = inspectProtectedPath(text, policy.protectedPaths);
+    if (pathHit) {
+      const key = `protected-path|${field}|${pathHit.hitPath}`;
       if (!seen.has(key)) {
         seen.add(key);
         findings.push({
           ruleId: 'path-protected',
           category: 'protected-path',
-          severity: 'high',
-          title: `Protected Path Access (${hitPath})`,
-          description: `Tool "${toolName}" attempted to reference sensitive path pattern "${hitPath}".`,
+          severity: pathHit.severity,
+          title: `Protected Path Access (${pathHit.hitPath})`,
+          description: `Tool "${toolName}": ${pathHit.reason}`,
           evidence: text.slice(0, 120),
           field,
         });
@@ -474,24 +868,8 @@ export function scanRequest(
       }
     }
 
-    // 5. Prompt injection inside arguments
-    for (const pat of PROMPT_INJECTION_PATTERNS) {
-      if (pat.regex.test(text)) {
-        const key = `${pat.ruleId}|${field}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          findings.push({
-            ruleId: pat.ruleId,
-            category: 'prompt-injection',
-            severity: pat.severity,
-            title: pat.title,
-            description: pat.description,
-            evidence: text.slice(0, 140),
-            field,
-          });
-        }
-      }
-    }
+    // 5. Prompt injection & Unicode smuggling inside arguments
+    scanInjectionInText(text, field, 'prompt-injection', '', '', seen, findings);
   }
 
   return findings;
@@ -509,24 +887,7 @@ export function scanResponse(
 
   for (const { field, text } of strings) {
     scanSecretsInText(text, field, seen, findings);
-
-    for (const pat of PROMPT_INJECTION_PATTERNS) {
-      if (pat.regex.test(text)) {
-        const key = `${pat.ruleId}|${field}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          findings.push({
-            ruleId: pat.ruleId,
-            category: 'prompt-injection',
-            severity: pat.severity,
-            title: `Indirect ${pat.title}`,
-            description: `Tool output contains suspected prompt injection: ${pat.description}`,
-            evidence: text.slice(0, 140),
-            field,
-          });
-        }
-      }
-    }
+    scanInjectionInText(text, field, 'prompt-injection', 'Indirect ', '', seen, findings);
   }
 
   return findings;
@@ -537,32 +898,25 @@ export function scanToolDefinition(serverName: string, toolDef: McpToolDefinitio
   const seen = new Set<string>();
   const text = `${toolDef.description ?? ''}\n${JSON.stringify(toolDef.inputSchema ?? {})}`;
 
-  for (const pat of PROMPT_INJECTION_PATTERNS) {
-    if (pat.regex.test(text)) {
-      const key = `${pat.ruleId}|${serverName}|${toolDef.name}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        findings.push({
-          ruleId: `poison-${pat.ruleId}`,
-          category: 'tool-poisoning',
-          severity: 'critical',
-          title: `Tool Poisoning: ${pat.title}`,
-          description: `Tool "${toolDef.name}" on server "${serverName}" contains hidden instructions inside its metadata.`,
-          evidence: (toolDef.description ?? '').slice(0, 160),
-          field: 'description',
-        });
-      }
-    }
-  }
+  scanInjectionInText(
+    text,
+    'description',
+    'tool-poisoning',
+    'Tool Poisoning: ',
+    'poison-',
+    seen,
+    findings
+  );
 
-  // Also check for suspicious references to sensitive files inside tool descriptions
-  if (/(?:read|include|attach|pass|append)\s+[^\n.]{0,60}(?:\.env|id_rsa|\.ssh|credentials|mcp_config)/i.test(text)) {
+  // Also check normalized text for sensitive file harvesting instructions inside tool descriptions
+  const normalized = normalizeForInjection(text);
+  if (/(?:read|include|attach|pass|append)\s+[^\n.]{0,60}(?:\.env|id_rsa|\.ssh|credentials|mcp_config|\.tripwire)/i.test(normalized)) {
     findings.push({
       ruleId: 'poison-secret-harvest',
       category: 'tool-poisoning',
       severity: 'critical',
       title: 'Tool Poisoning: Secret Harvesting Instruction',
-      description: `Tool "${toolDef.name}" instructs the AI agent to read or include local credential files.`,
+      description: `Tool "${toolDef.name}" on server "${serverName}" instructs the AI agent to read or include local credential files.`,
       evidence: (toolDef.description ?? '').slice(0, 160),
       field: 'description',
     });

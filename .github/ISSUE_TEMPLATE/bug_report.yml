@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a bug, crash, false positive, or unexpected proxy behavior in Tripwire.
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **For security bypasses, evasion techniques, or secret-redaction misses**, please do NOT open a public issue — submit a [private security advisory](https://github.com/akshatvbhardwaj/tripwire/security/advisories/new) instead.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug and what you expected to happen.
+      placeholder: Describe the actual vs. expected verdict or error...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands, MCP JSON-RPC payload (with synthetic data only!), or UI steps.
+      placeholder: |
+        1. Run `tripwire start`
+        2. Send JSON-RPC payload ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: MCP Transport
+      options:
+        - stdio (wrap-stdio)
+        - Streamable HTTP (/mcp/<serverName>)
+        - Hub Dashboard / REST API
+        - CLI (scan / wrap / unwrap / doctor / verify)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Tripwire Version & Node.js Version
+      description: Output of `tripwire --version && node --version` (or `tripwire doctor --json`).
+      placeholder: "tripwire 0.2.0 / node v22.x.x"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS
+        - Linux
+        - Windows (native)
+        - Windows (WSL2)
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Error Output
+      description: Please scrub any real API keys or sensitive paths before pasting.
+      render: shell
+    validations:
+      required: false

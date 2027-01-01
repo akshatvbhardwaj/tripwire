@@ -1,14 +1,24 @@
 import type http from 'node:http';
-import { maxSeverity, redactPayload, scanRequest, scanResponse } from '../core/scanner.js';
+import {
+  maxSeverity,
+  neutralizePromptInjection,
+  redactPayload,
+  scanRequest,
+  scanResponse,
+} from '../core/scanner.js';
+import { SessionTaintRegistry } from '../core/taint.js';
 import type { McpToolDefinition, PolicyConfig, BreakpointResolution, ThreatFinding } from '../core/types.js';
-import type { PolicyEngine } from '../core/policy.js';
+import { validateUpstreamUrl, type PolicyEngine } from '../core/policy.js';
 import type { RugPullDetector } from '../core/rugpull.js';
 import type { AuditLedger } from '../core/audit.js';
+
+const defaultTaintRegistry = new SessionTaintRegistry();
 
 export interface HttpProxyDeps {
   policyEngine: PolicyEngine;
   rugPull: RugPullDetector;
   audit: AuditLedger;
+  taint?: SessionTaintRegistry;
   createBreakpoint: (input: {
     serverName: string;
     method: string;
@@ -36,9 +46,15 @@ export async function handleHttpMcpProxy(
   deps: HttpProxyDeps
 ): Promise<void> {
   const policy: PolicyConfig = deps.policyEngine.get();
+  const taint = deps.taint ?? defaultTaintRegistry;
   const upstreamUrl = policy.httpUpstreams[serverName];
   if (!upstreamUrl) {
     sendJson(res, 404, { error: `Unknown HTTP MCP upstream "${serverName}". Configure it in Policy > httpUpstreams.` });
+    return;
+  }
+  const upstreamCheck = validateUpstreamUrl(upstreamUrl);
+  if (!upstreamCheck.ok) {
+    sendJson(res, 403, { error: `Tripwire SSRF guard blocked upstream "${serverName}": ${upstreamCheck.error}` });
     return;
   }
 
@@ -73,7 +89,10 @@ export async function handleHttpMcpProxy(
     toolName = method === 'tools/call' ? String(params.name ?? 'unknown_tool') : String(params.uri ?? 'resource');
     const args = (method === 'tools/call' ? (params.arguments ?? {}) : { uri: params.uri }) as Record<string, unknown>;
     const quarantined = deps.rugPull.isQuarantined(serverName, toolName);
-    findings = scanRequest(serverName, toolName, args, policy);
+    findings = [
+      ...scanRequest(serverName, toolName, args, policy),
+      ...(method === 'tools/call' ? taint.toFindings(toolName, args) : []),
+    ];
     const verdict = deps.policyEngine.evaluate(serverName, toolName, findings, quarantined);
     ruleMatched = verdict.ruleMatched;
     const severity = maxSeverity(findings, verdict.action === 'block' ? 'critical' : 'low');
@@ -168,13 +187,15 @@ export async function handleHttpMcpProxy(
   }
 
   try {
-    const upstreamRes = await fetch(upstreamUrl, {
+    const upstreamRes = await fetch(upstreamCheck.url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
       },
       body: JSON.stringify(outboundBody),
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000),
     });
 
     const contentType = upstreamRes.headers.get('content-type') || 'application/json';
@@ -199,6 +220,8 @@ export async function handleHttpMcpProxy(
       let secretTypes: string[] = [];
       let responseFindings: ThreatFinding[] = [];
       if (json.result && (method === 'tools/call' || method === 'resources/read')) {
+        // Record raw secret hashes into in-memory taint registry BEFORE redacting
+        taint.recordSecretsFromPayload(json.result);
         responseFindings = scanResponse(serverName, toolName, json.result, policy);
         if (policy.dlpRedaction) {
           const r = redactPayload(json.result);
@@ -208,6 +231,13 @@ export async function handleHttpMcpProxy(
             secretTypes = r.types;
             if (decision === 'allow') decision = 'redact';
           }
+        }
+        if (
+          policy.sanitizePromptInjection !== false &&
+          responseFindings.some((f) => f.category === 'prompt-injection')
+        ) {
+          json.result = neutralizePromptInjection(json.result);
+          if (decision === 'allow') decision = 'redact';
         }
       }
 

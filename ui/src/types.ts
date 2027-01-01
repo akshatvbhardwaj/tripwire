@@ -2,6 +2,7 @@ export type Severity = 'low' | 'medium' | 'high' | 'critical';
 export type Decision = 'allow' | 'block' | 'redact' | 'mock' | 'edited' | 'pending';
 export type FirewallMode = 'monitor' | 'balanced' | 'strict';
 export type RuleAction = 'allow' | 'ask' | 'block';
+export type ScanTestTarget = 'request' | 'response' | 'tool_definition';
 
 export interface ThreatFinding {
   ruleId: string;
@@ -31,6 +32,24 @@ export interface PolicyConfig {
   protectedPaths: string[];
   rules: ToolRule[];
   httpUpstreams: Record<string, string>;
+  webhookUrl?: string;
+  sanitizePromptInjection?: boolean;
+}
+
+export interface ScanTestRequest {
+  serverName?: string;
+  toolName?: string;
+  target: ScanTestTarget;
+  payload: unknown;
+}
+
+export interface ScanTestResponse {
+  findings: ThreatFinding[];
+  severity: Severity;
+  redactedPreview: unknown;
+  secretsRedacted: number;
+  secretTypes: string[];
+  durationMs: number;
 }
 
 export interface RugPullDiff {

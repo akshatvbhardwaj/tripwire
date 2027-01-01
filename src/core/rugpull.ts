@@ -224,6 +224,21 @@ export class RugPullDetector {
     return entry;
   }
 
+  deleteByServers(serverNames: string[]): number {
+    const targets = new Set(serverNames);
+    let removed = 0;
+    for (const [k, entry] of this.locks.entries()) {
+      if (targets.has(entry.serverName)) {
+        this.locks.delete(k);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.save();
+    }
+    return removed;
+  }
+
   clear(): void {
     this.locks.clear();
     this.save();

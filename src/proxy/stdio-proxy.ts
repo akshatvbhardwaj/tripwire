@@ -2,7 +2,14 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline from 'node:readline';
 import { PolicyEngine } from '../core/policy.js';
 import { RugPullDetector } from '../core/rugpull.js';
-import { maxSeverity, redactPayload, scanRequest, scanResponse } from '../core/scanner.js';
+import {
+  maxSeverity,
+  neutralizePromptInjection,
+  redactPayload,
+  scanRequest,
+  scanResponse,
+} from '../core/scanner.js';
+import { SessionTaintRegistry } from '../core/taint.js';
 import { AuditLedger } from '../core/audit.js';
 import type {
   BreakpointResolution,
@@ -64,6 +71,7 @@ export async function runStdioProxy(opts: StdioProxyOptions): Promise<void> {
   const hubBase = opts.hubUrl?.replace(/\/+$/, '') || '';
   const policyEngine = new PolicyEngine();
   const rugPull = new RugPullDetector();
+  const taint = new SessionTaintRegistry();
   let localAudit: AuditLedger | null = null;
   const inFlight = new Map<string | number, InFlightMeta>();
 
@@ -120,7 +128,24 @@ export async function runStdioProxy(opts: StdioProxyOptions): Promise<void> {
   });
 
   const writeClient = (obj: JsonRpcMessage) => {
-    process.stdout.write(`${JSON.stringify(obj)}\n`);
+    if (!process.stdout.destroyed && process.stdout.writable) {
+      process.stdout.write(`${JSON.stringify(obj)}\n`);
+    }
+  };
+
+  const failOrphanedRequests = (reason: string) => {
+    if (inFlight.size === 0) return;
+    for (const [id] of inFlight.entries()) {
+      writeClient({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32000,
+          message: reason,
+        },
+      });
+    }
+    inFlight.clear();
   };
 
   const writeUpstream = (obj: JsonRpcMessage) => {
@@ -235,6 +260,10 @@ export async function runStdioProxy(opts: StdioProxyOptions): Promise<void> {
         let finalResult: unknown = msg.result ?? msg.error ?? null;
         let secretsRedacted = 0;
         let secretTypes: string[] = [];
+        if (msg.result) {
+          // Record raw secret hashes into in-memory taint registry BEFORE redacting
+          taint.recordSecretsFromPayload(msg.result);
+        }
         const responseFindings = msg.result
           ? scanResponse(opts.serverName, meta.toolName, msg.result, policy)
           : [];
@@ -249,16 +278,22 @@ export async function runStdioProxy(opts: StdioProxyOptions): Promise<void> {
           }
         }
 
+        const hasPromptInjection = responseFindings.some((f) => f.category === 'prompt-injection');
+        if (msg.result && hasPromptInjection && policy.sanitizePromptInjection !== false) {
+          const neutralized = neutralizePromptInjection(msg.result);
+          msg.result = neutralized as Record<string, unknown>;
+          finalResult = neutralized;
+        }
+
         const allFindings = [...meta.findings, ...responseFindings];
         let decision: Decision = meta.decision;
         if (secretsRedacted > 0 && decision === 'allow') {
           decision = 'redact';
         } else if (
-          responseFindings.some((f) => f.category === 'prompt-injection') &&
-          policy.blockPromptInjection &&
+          hasPromptInjection &&
+          (policy.blockPromptInjection || policy.sanitizePromptInjection !== false) &&
           decision === 'allow'
         ) {
-          // Flag visibly while passing safe warning metadata
           decision = 'redact';
         }
 
@@ -348,7 +383,7 @@ export async function runStdioProxy(opts: StdioProxyOptions): Promise<void> {
             : { uri: params.uri };
 
         const policy = await getActivePolicy();
-        policyEngine.update(policy);
+        const activePolicy = new PolicyEngine(null, policy);
 
         // Check quarantine status via hub first, fallback local
         let isQuarantined = false;
@@ -370,8 +405,11 @@ export async function runStdioProxy(opts: StdioProxyOptions): Promise<void> {
           isQuarantined = rugPull.isQuarantined(opts.serverName, toolName);
         }
 
-        const findings = scanRequest(opts.serverName, toolName, args, policy);
-        const verdict = policyEngine.evaluate(opts.serverName, toolName, findings, isQuarantined);
+        const findings = [
+          ...scanRequest(opts.serverName, toolName, args, policy),
+          ...(method === 'tools/call' ? taint.toFindings(toolName, args) : []),
+        ];
+        const verdict = activePolicy.evaluate(opts.serverName, toolName, findings, isQuarantined);
         const severity = maxSeverity(findings, verdict.action === 'block' ? 'critical' : 'low');
 
         if (verdict.action === 'block') {
@@ -545,9 +583,17 @@ export async function runStdioProxy(opts: StdioProxyOptions): Promise<void> {
     });
   });
 
-  const shutdown = () => {
+  let closed = false;
+  const closeResources = () => {
+    if (closed) return;
+    closed = true;
     try {
-      child.kill('SIGTERM');
+      upRl.close();
+    } catch {
+      // ignore
+    }
+    try {
+      cliRl.close();
     } catch {
       // ignore
     }
@@ -557,31 +603,61 @@ export async function runStdioProxy(opts: StdioProxyOptions): Promise<void> {
       } catch {
         // ignore
       }
+      localAudit = null;
     }
   };
 
-  process.on('SIGINT', () => {
-    shutdown();
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    shutdown();
-    process.exit(0);
+  child.stdin.on('error', () => {
+    // ignore EPIPE when upstream exits mid-write
   });
 
+  const shutdown = () => {
+    failOrphanedRequests('Tripwire: proxy shutting down before upstream responded.');
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    closeResources();
+  };
+
+  const onSigInt = () => {
+    shutdown();
+    process.exit(0);
+  };
+  const onSigTerm = () => {
+    shutdown();
+    process.exit(0);
+  };
+
+  process.on('SIGINT', onSigInt);
+  process.on('SIGTERM', onSigTerm);
+
   await new Promise<void>((resolve) => {
-    child.on('exit', (code) => {
-      if (localAudit) {
-        try {
-          localAudit.close();
-        } catch {
-          // ignore
-        }
-      }
-      resolve();
+    let settled = false;
+    const finish = (reason: string, code: number | null) => {
+      if (settled) return;
+      settled = true;
+      failOrphanedRequests(reason);
+      closeResources();
+      process.off('SIGINT', onSigInt);
+      process.off('SIGTERM', onSigTerm);
       if (code && code !== 0) {
         process.exitCode = code;
       }
+      resolve();
+    };
+
+    child.on('error', (err) => {
+      logErr(`upstream spawn/process error: ${err.message}`);
+      finish(`Tripwire: upstream MCP server error (${err.message}).`, 1);
+    });
+
+    child.on('exit', (code, signal) => {
+      finish(
+        `Tripwire: upstream MCP server exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'}).`,
+        code
+      );
     });
   });
 }

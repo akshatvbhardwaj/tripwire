@@ -1,6 +1,6 @@
 {
   "name": "@akshatvbhardwaj/tripwire",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Visual MCP Firewall & Live Interceptor for AI Agents — Little Snitch + DevTools for Claude Code, Cursor, Antigravity, and Windsurf.",
   "type": "module",
   "bin": {

@@ -1,0 +1,80 @@
+name: Detection Rule Proposal
+description: Suggest a new deterministic DLP, prompt-injection, evasion, or destructive command rule.
+title: "[rule]: "
+labels: ["rule", "security"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tripwire detection rules are **100% deterministic, zero-LLM, and local-first**. Use **synthetic test strings only** — never paste real credentials or active exploits.
+
+  - type: input
+    id: rule_id
+    attributes:
+      label: Proposed Rule ID
+      description: Follow existing naming prefixes (e.g. `dlp-`, `inj-`, `cmd-`, `sql-`, `path-`, `egress-`, `poison-`).
+      placeholder: "dlp-new-provider-key"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Rule Category
+      options:
+        - secret-dlp
+        - prompt-injection
+        - destructive-command
+        - protected-path
+        - tool-poisoning
+        - rug-pull
+        - suspicious-egress
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Proposed Severity
+      options:
+        - critical
+        - high
+        - medium
+        - low
+    validations:
+      required: true
+
+  - type: textarea
+    id: threat
+    attributes:
+      label: Threat / Pattern Rationale
+      description: Explain what attack, secret format, or unsafe action this rule detects and why it matters.
+    validations:
+      required: true
+
+  - type: textarea
+    id: true_positives
+    attributes:
+      label: Synthetic True-Positive Samples
+      description: Provide synthetic examples that SHOULD match (no real secrets!).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: false_positives
+    attributes:
+      label: Benign / False-Positive Samples
+      description: Provide normal strings or code snippets that MUST NOT trigger this rule.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: pattern
+    attributes:
+      label: Candidate Regex or Normalization Logic
+      description: Keep regexes linear-time (avoid catastrophic backtracking / ReDoS).
+      render: text
+    validations:
+      required: false

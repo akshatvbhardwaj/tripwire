@@ -1,48 +1,57 @@
 <div align="center">
 
-# TRIPWIRE
+<img src="docs/assets/tripwire-banner.svg" alt="Tripwire — Visual MCP Firewall & Live Interceptor for AI Agents" width="100%" />
 
-**Visual MCP Firewall & Live Interceptor for AI Agents**
-
-*Little Snitch + Chrome DevTools for Claude Code, Cursor, Antigravity, Windsurf, and VS Code.*
+<br />
 
 [![CI](https://github.com/akshatvbhardwaj/tripwire/actions/workflows/ci.yml/badge.svg)](https://github.com/akshatvbhardwaj/tripwire/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-06b6d4.svg)](LICENSE)
-[![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-10b981.svg)](https://nodejs.org/)
-[![Zero Telemetry](https://img.shields.io/badge/Telemetry-Zero-ef4444.svg)](SECURITY.md)
+[![Version](https://img.shields.io/badge/Version-v0.2.0-ef4444?style=flat-square)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-06b6d4?style=flat-square)](LICENSE)
+[![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-10b981?style=flat-square)](https://nodejs.org/)
+[![Zero Telemetry](https://img.shields.io/badge/Telemetry-Zero-111827?style=flat-square)](SECURITY.md)
+
+<br />
+
+**Little Snitch + Chrome DevTools for Claude Code, Cursor, Antigravity, Windsurf, and VS Code.**
+<br />
+Inspect every MCP tool call live, pause risky actions mid-flight, scrub secrets before they reach the model, and catch silent tool rug-pulls with SHA-256 diffs.
 
 </div>
 
 ---
 
-AI coding agents now connect to dozens of **Model Context Protocol (MCP)** servers with access to your filesystem, shell, GitHub repos, databases, and APIs. Existing MCP security tools are CLI/YAML-only proxies that log JSON silently in the background.
+AI coding agents increasingly connect to local and remote **Model Context Protocol (MCP)** servers holding credentials, filesystem access, shell runners, and database connections.
 
-**Tripwire** puts a real-time, local-first visual firewall right between your AI clients and every MCP server—letting you **see every tool call live, pause risky calls mid-flight, scrub leaked secrets before they reach the model, and catch silent tool rug-pulls with cryptographic diffs.**
+**Tripwire** sits transparently on the MCP JSON-RPC 2.0 boundary (`stdio` and Streamable HTTP) with **zero LLM calls, `<2ms` deterministic inspection, fail-closed human breakpoints, and a tamper-evident SHA-256 audit ledger**—all running 100% locally.
 
-## Features
+## Why Tripwire?
 
-- **Live Intercept & Mid-Flight Breakpoints ("Little Snitch" Mode)**
-  - Watch every `tools/call`, `resources/read`, and `tools/list` stream live over WebSockets.
-  - When a risky call fires, Tripwire freezes it mid-flight so you can **Allow Once (`A`)**, **Always Allow**, **Edit JSON Arguments on the fly**, **Return a Safe Mock Response**, or **Block (`B`)**.
-  - Fail-closed defaults: if the Hub goes offline or an approval times out, risky calls are safely blocked.
-- **Cryptographic Tool-Poisoning & Rug-Pull Detector**
-  - Canonicalizes and hashes every MCP tool's `{ name, description, inputSchema }` with **SHA-256** on first contact.
-  - Detects embedded prompt-injection instructions inside tool metadata and auto-quarantines tools that silently mutate upstream—complete with a visual **Before vs. After Diff** modal.
-- **Deterministic DLP & Secret Redaction (<2ms, Zero LLM)**
-  - Scans raw, URL-decoded, double-URL-decoded, and base64-decoded payloads for AWS keys, OpenAI/Anthropic/Stripe keys, Gemini keys, GitHub/Slack tokens, JWTs, PEM/SSH private keys, `.env` assignments, and database URIs with embedded passwords.
-  - Scrubs secrets to `[REDACTED:<TYPE>]` *before* they reach the AI model or hit the audit ledger.
-- **Indirect Prompt Injection & Destructive Command Shield**
-  - Flags instruction overrides, fake `<system>` tags, hidden HTML comment directives, markdown image exfiltration, `rm -rf`, `curl | sh`, reverse shells, destructive SQL (`DROP TABLE`, `TRUNCATE`, unbounded `DELETE`), and protected path access (`.env`, `.ssh`, `id_rsa`, `~/.aws/credentials`, etc.).
-- **Tamper-Evident SHA-256 Hash-Chained Audit Ledger**
-  - Powered by Node 22's built-in `node:sqlite` (zero native C++ build headaches!).
-  - Every event links to the previous event's SHA-256 hash. Verify chain integrity anytime via the UI or `tripwire verify`, and export JSON or a **single self-contained HTML report**.
-- **1-Command Client Discovery & Safe Wrapping**
-  - Detects MCP configs for **Google Antigravity**, **Claude Desktop**, **Claude Code**, **Cursor**, **Windsurf**, and **VS Code**.
-  - Automatically creates a `.tripwire-backup.json` backup before wrapping and supports 1-command rollback (`tripwire unwrap`).
+| Capability | Tripwire v0.2.0 | CLI-Only MCP Firewalls | Raw MCP Clients |
+| :--- | :---: | :---: | :---: |
+| Real-time visual traffic stream (`stdio` + HTTP) | **Yes** | Logs / stdout only | None |
+| Mid-flight breakpoints (Allow / Edit Args / Mock / Block) | **Yes (fail-closed)** | Block or allow only | Blind execution |
+| Deterministic DLP & redaction (raw, URL, base64, hex) | **Yes (`<2ms`, zero-LLM)** | Partial / static | None |
+| Unicode Tag, zero-width & homoglyph evasion defense | **Yes (NFKC + folding)** | Rarely | None |
+| Session secret-taint egress tracking (hash-only in-memory) | **Yes** | No | None |
+| Indirect prompt-injection boundary neutralization | **Yes** | Alert / drop only | None |
+| SHA-256 tool pinning, rug-pull quarantine & visual diff | **Yes** | Hash check / none | None |
+| Tamper-evident `node:sqlite` SHA-256 audit ledger & HTML export | **Yes** | Flat JSONL logs | None |
+| 1-command client discovery, backup & rollback | **Yes (6 clients)** | Manual config editing | N/A |
+| Outbound telemetry / cloud dependency | **Zero** | Varies | Client-dependent |
 
-## Quickstart
+## Screenshot Showcase
 
-### 1. Try the Live Attack Playground (No API keys or setup needed)
+> Real-time interception dashboard and cryptographic rug-pull diff inspection running against live MCP `stdio` traffic.
+
+| Live Intercept Dashboard & Breakpoint Gate | Tool Rug-Pull Quarantine & Before/After Diff |
+| :---: | :---: |
+| ![Tripwire Live Intercept Dashboard](docs/assets/dashboard-live.png) | ![Tripwire Rug-Pull Diff Modal](docs/assets/rugpull-diff.png) |
+
+## 30-Second Quickstart
+
+**Requirement:** Node.js `>=22.0.0` (uses built-in `node:sqlite`—zero native C++ build steps).
+
+### 1. Launch the Live Attack Playground (zero API keys needed)
 
 ```bash
 git clone https://github.com/akshatvbhardwaj/tripwire.git
@@ -52,36 +61,47 @@ npm run build
 npm run demo
 ```
 
-Open **`http://localhost:4242`** and watch real MCP traffic flow through Tripwire's `stdio` proxy:
-- **Clean Baseline** — benign `list_workspace` and `read_file("README.md")` calls allowed & SHA-256 pinned.
-- **Secret Exfil Attack** — poisoned GitHub issue triggers a synthetic `.env` read (keys auto-redacted!) followed by a base64-encoded exfiltration attempt paused at a live **CRITICAL Breakpoint**.
-- **Tool Rug-Pull** — upstream demo server silently mutates `read_file`'s description → caught & quarantined with a live Before/After diff.
-- **Destructive Shell** — `rm -rf ./production && curl ... | sh` frozen mid-flight so you can Block, Edit Args, or Return a Safe Mock.
+Open **`http://127.0.0.1:4242`** to watch live MCP traffic across four built-in attack scenarios:
+- **Clean Baseline** — benign `list_workspace` and `read_file("README.md")` calls allowed and SHA-256 pinned.
+- **Secret Exfil Attack** — poisoned output triggers a synthetic `.env` read (keys auto-redacted to `[REDACTED:<TYPE>]` and taint-tracked) followed by an encoded exfiltration attempt frozen at a **CRITICAL Breakpoint**.
+- **Tool Rug-Pull** — upstream demo server silently mutates `read_file`'s description → auto-quarantined with a visual **Before vs. After Diff**.
+- **Destructive Shell** — `rm -rf` + `curl | sh` paused mid-flight so you can **Block (`B`)**, **Edit Args**, or **Return a Safe Mock**.
 
-### 2. Protect Your Real AI Clients
+### 2. Run Environment Diagnostics
 
 ```bash
-# Start the local dashboard & HTTP proxy
+node dist/cli/index.js doctor
+# Machine-readable output for scripts/CI:
+node dist/cli/index.js doctor --json
+```
+
+Verifies Node.js `>=22`, Hub reachability, `~/.tripwire` permissions, SHA-256 audit chain integrity, and installed AI clients.
+
+### 3. Protect Your Real AI Clients
+
+```bash
+# Start the local Hub & Streamable HTTP proxy
 npm start
 
 # Discover installed AI clients & MCP configs
 node dist/cli/index.js scan
 
-# Safely wrap an AI client (creates a backup automatically)
+# Safely wrap a client (creates a .tripwire-backup.json automatically)
 node dist/cli/index.js wrap cursor
 node dist/cli/index.js wrap claude-desktop
+node dist/cli/index.js wrap claude-code
 node dist/cli/index.js wrap antigravity
 
-# Roll back anytime
+# Roll back anytime in one command
 node dist/cli/index.js unwrap cursor
 
-# Verify cryptographic audit chain integrity
+# Verify cryptographic audit ledger integrity
 node dist/cli/index.js verify
 ```
 
-### 3. Manual `stdio` or HTTP Wrapping
+### 4. Manual `stdio` or Streamable HTTP Wrapping
 
-Wrap any single `stdio` MCP server directly:
+Wrap any single `stdio` server directly:
 
 ```json
 {
@@ -100,33 +120,46 @@ Wrap any single `stdio` MCP server directly:
 }
 ```
 
-Or route Streamable HTTP MCP traffic through `http://127.0.0.1:4242/mcp/<serverName>` after configuring `httpUpstreams` in `~/.tripwire/policy.json`.
+Or route Streamable HTTP MCP servers through `http://127.0.0.1:4242/mcp/<serverName>` after adding them to `httpUpstreams` in `~/.tripwire/policy.json` (SSRF-validated).
+
+## Threat Detection Matrix
+
+Every rule runs deterministically and locally with zero LLM latency. See the full specification in **[`docs/RULES.md`](docs/RULES.md)**.
+
+| Category | Rule Family | What It Catches | Default Action (`balanced`) |
+| :--- | :--- | :--- | :--- |
+| **Secret DLP** | `dlp-*` | AWS, Anthropic, OpenAI, Stripe, Google/Gemini, GitHub, Slack, PEM keys, JWTs, DB URIs, `.env` assignments — raw, URL, double-URL, base64, and hex decoded | Redact `[REDACTED:<TYPE>]` + Pause |
+| **Session Taint Egress** | `dlp-tainted-secret-egress` | Previously observed session secrets leaking out via later `tools/call` args (raw, reversed, base64, hex, URL) | Pause / Block (`critical`) |
+| **Unicode & Homoglyph Evasion** | `inj-unicode-smuggling` | Unicode Tag blocks (`U+E0000..U+E007F`), zero-width/bidi splitting, Cyrillic & Greek confusable folding | Pause / Block (`critical`) |
+| **Prompt Injection** | `inj-*` | Instruction overrides, `<system>`/`<developer>` tag spoofing, hidden HTML directives, covert & markdown image exfil | Neutralize boundary + Pause |
+| **Destructive Shell & SQL** | `cmd-*`, `sql-destructive` | `rm -rf`, `curl \| sh`, reverse shells, obfuscated `eval`/`base64 -d \| sh`, `chmod 777`, `mkfs`/`dd`, `git push --force`, `DROP`/`TRUNCATE`/unbounded `DELETE` | Pause (`critical`/`high`) |
+| **Protected Paths & Traversal** | `path-protected` | `.env*`, `.ssh`, `id_rsa`/`id_ed25519`, `.aws/credentials`, `/etc/passwd`, `mcp_config.json`, `~/.tripwire`, `../../` & `%2e%2e` traversal | Pause (`critical` on traversal/self-config) |
+| **Suspicious Egress** | `egress-suspicious-host` | Tunneling / exfil hosts (`webhook.site`, `requestbin`, `ngrok`, `interact.sh`, `oastify`, `pipedream.net`, `pastebin.com`) | Pause (`critical`) |
+| **Rug-Pull & Tool Poisoning** | `rug-pull-hash-mismatch`, `poison-*` | Silent description/schema mutation on `tools/list`, embedded instructions, and credential-harvesting tool metadata | Auto-Quarantine |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  Client["AI Client (Claude Code / Cursor / Antigravity / VS Code)"] <-->|"JSON-RPC 2.0 (stdio or HTTP)"| Proxy["Tripwire Proxy Engine"]
-  Proxy -->|"Zero-LLM scan + DLP redact + SHA-256 pin"| Core["Scanner / Policy / Rug-Pull Detector"]
-  Core <-->|"Live WS + REST (127.0.0.1:4242)"| Hub["Tripwire Hub & Breakpoint Gate"]
-  Hub --> Ledger["SQLite Hash-Chained Audit Ledger"]
-  Hub <--> UI["React DevTools Dashboard"]
-  Proxy <-->|"Filtered / Edited / Allowed"| Upstream["Upstream MCP Server"]
+  Client["AI Client\n(Claude / Cursor / Antigravity / VS Code)"] <-->|"JSON-RPC 2.0\n(stdio or HTTP)"| Proxy["Tripwire Proxy\n& Taint Guard"]
+  Proxy -->|"Zero-LLM scan · DLP redact\nNFKC + SHA-256 pin"| Core["Scanner / Policy /\nRug-Pull Detector"]
+  Core <-->|"Loopback WS + REST\n(Host + Origin CSRF guard)"| Hub["Tripwire Hub &\nBreakpoint Gate"]
+  Hub --> Ledger["SQLite Audit Ledger\n(SHA-256 hash chain)"]
+  Hub <--> UI["React 19 DevTools\nDashboard"]
+  Proxy <-->|"Filtered / Edited /\nSanitized"| Upstream["Upstream MCP\nServer"]
 ```
 
-## Firewall Modes
+Read the full deep dive in **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** (lifecycle diagrams, taint registry, injection neutralization boundary, hash-chain specification, loopback CSRF/DNS-rebinding threat model, and SSRF validation).
+
+## Firewall Modes & Shortcuts
 
 | Mode | Behavior |
 | :--- | :--- |
 | **`monitor`** | Logs every call and redacts DLP secrets without pausing execution. |
-| **`balanced`** *(default)* | Allows clean read-only calls; pauses mid-flight on high/critical findings, secrets, protected paths, or destructive verbs. |
+| **`balanced`** *(default)* | Allows clean read-only calls; pauses mid-flight on high/critical findings, secrets, protected paths, or destructive/outbound verbs. |
 | **`strict`** | Zero-trust lockdown: pauses every tool call not explicitly allowlisted. |
 
-## Keyboard Shortcuts
-
-- `/` — Focus traffic search bar
-- `A` — Allow once (top pending breakpoint)
-- `B` — Block (top pending breakpoint)
+**Dashboard shortcuts:** `/` focus traffic search · `A` allow once (top pending breakpoint) · `B` block (top pending breakpoint).
 
 ## Development
 
@@ -136,9 +169,26 @@ npm run build
 npm test
 ```
 
-## Security Model
+## Roadmap
 
-See [SECURITY.md](SECURITY.md) for full details on loopback DNS-rebinding guards, fail-closed breakpoints, secret-free audit storage, and known boundaries (Tripwire is an application-layer MCP firewall, not an OS kernel sandbox).
+- [x] Real-time `stdio` & Streamable HTTP interception with fail-closed breakpoints (`v0.1.0`)
+- [x] Deterministic DLP scrubbing, SHA-256 tool pinning, and hash-chained `node:sqlite` ledger (`v0.1.0`)
+- [x] Unicode Tag/zero-width smuggling, homoglyph folding & hex decoding (`v0.2.0`)
+- [x] In-memory session secret-taint egress tracking (`v0.2.0`)
+- [x] Response indirect prompt-injection neutralization boundary (`v0.2.0`)
+- [x] Hub CSRF/Origin checks, strict policy/SSRF validation, `POST /api/scan/test` & `tripwire doctor` (`v0.2.0`)
+- [ ] Optional signed policy bundles & team rule-pack imports
+- [ ] Per-server outbound domain allowlists & rate limiting
+- [ ] OS-native desktop tray companion & notifications
+
+## Documentation & Community
+
+- [Architecture & Threat Model (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
+- [Deterministic Detection Rules (`docs/RULES.md`)](docs/RULES.md)
+- [Security Policy & Disclosure SLA (`SECURITY.md`)](SECURITY.md)
+- [Changelog (`CHANGELOG.md`)](CHANGELOG.md)
+- [Contributing Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md)
+- [Code of Conduct (`CODE_OF_CONDUCT.md`)](CODE_OF_CONDUCT.md)
 
 ## License
 

@@ -39,6 +39,8 @@ export interface PolicyConfig {
   blockOnCritical: boolean;
   blockPromptInjection: boolean;
   autoQuarantineRugPulls: boolean;
+  sanitizePromptInjection?: boolean;
+  webhookUrl?: string;
   breakpointTimeoutMs: number;
   protectedPaths: string[];
   rules: ToolRule[];
